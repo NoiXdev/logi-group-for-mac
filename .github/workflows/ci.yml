@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Same label as release.yml, so the gate reads the compiler the release is built with.
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      # Compiler-warning budget (unique file:line:column locations). Measured locally on
+      # 2026-12-10 (Swift 6.4): 0. Raising it accepts a warning forever.
+      MAX_WARNINGS: 0
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+      - name: Build
+        run: |
+          set -o pipefail
+          swift build 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - name: Unit-Tests
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          scripts/test.sh --no-parallel --event-stream-output-path "$RUNNER_TEMP/test-events.jsonl" \
+            2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Test verdicts from the event stream
+        # Runs on red and green alike: it names every test that recorded an
+        # issue, from the event file rather than from stdout, so a red run
+        # always says which test. `issueRecorded` carries the test's id and
+        # the expectation text; `testEnded` carries the verdict sentence.
+        if: always()
+        run: |
+          set -euo pipefail
+          events="$RUNNER_TEMP/test-events.jsonl"
+          if [ ! -s "$events" ]; then
+            echo "::warning::no event stream was written at $events"
+            exit 0
+          fi
+          echo "events: $(wc -l < "$events" | tr -d ' ') lines"
+          jq -r 'select(.kind == "event" and .payload.kind == "issueRecorded")
+                 | "::error::issue in \(.payload.testID // "<no test>"): \((.payload.messages // []) | map(.text) | join(" | "))"' \
+            "$events" || true
+          failed=$(jq -r 'select(.kind == "event" and .payload.kind == "testEnded")
+                          | (.payload.messages // []) | map(.text) | join(" ")
+                          | select(test(" failed after "))' "$events" || true)
+          if [ -n "$failed" ]; then
+            echo "----- failed verdicts -----"
+            printf '%s\n' "$failed"
+            echo "---------------------------"
+          else
+            echo "no failed verdict in the event stream"
+          fi
+      - name: Upload the event stream
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-events
+          path: ${{ runner.temp }}/test-events.jsonl
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Warning gate
+        # A gate that cannot fail is worse than no gate.
+        #
+        # It counts unique `file:line:column` locations, not matching lines:
+        # the compiler prints the same warning once per compilation pass, so
+        # the raw line count overstates the real figure. ANSI colour and
+        # hyperlink escapes are stripped first -- the Swift toolchain colours
+        # its diagnostics even into a file, and a coloured line does not
+        # start with the location the pattern looks for (measured locally on
+        # 2026-11-19: without stripping, four real warnings counted as zero).
+        #
+        # Both build logs are scanned so that warnings in test targets count
+        # too: `swift build` does not compile them, `swift test` does.
+        run: |
+          set -euo pipefail
+          cat "$RUNNER_TEMP/build.log" "$RUNNER_TEMP/test.log" \
+            | perl -pe 's/\e\][^\e\a]*(?:\e\\|\a)//g; s/\e\[[0-9;]*[A-Za-z]//g' \
+            > "$RUNNER_TEMP/compile.log"
+          warnings=$(grep -E '^[^[:space:]]+:[0-9]+:[0-9]+: warning:' \
+            "$RUNNER_TEMP/compile.log" | sort -u || true)
+          locations=$(printf '%s' "$warnings" \
+            | grep -oE '^[^[:space:]]+:[0-9]+:[0-9]+:' \
+            | sort -u || true)
+          if [ -n "$locations" ]; then
+            count=$(printf '%s\n' "$locations" | wc -l | tr -d ' ')
+          else
+            count=0
+          fi
+          echo "Unique warning locations: $count (budget: $MAX_WARNINGS)"
+          if [ -n "$warnings" ]; then
+            echo "----- warnings -----"
+            printf '%s\n' "$warnings"
+            echo "--------------------"
+          fi
+          if [ "$count" -gt "$MAX_WARNINGS" ]; then
+            echo "::error::$count compiler warning locations exceed the budget of $MAX_WARNINGS. Fix the new warning, or raise MAX_WARNINGS in .github/workflows/ci.yml and say in the commit message which warning it now pays for."
+            exit 1
+          fi
+          if [ "$count" -lt "$MAX_WARNINGS" ]; then
+            echo "::notice::Only $count warning locations left, below the budget of $MAX_WARNINGS. Lower MAX_WARNINGS in .github/workflows/ci.yml to keep the gate tight."
+          fi
+      - name: App bundle builds
+        # Ad-hoc signed debug bundle on every push, so a broken bundle step shows up before release day.
+        run: |
+          set -euo pipefail
+          scripts/build-app.sh -c debug
+          codesign --verify --strict build/LogiGroupForMac.app
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' build/LogiGroupForMac.app/Contents/Info.plist
